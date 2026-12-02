@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.omelette.musicshopbackend.mapper.OrderItemMapper">
+
+    <resultMap id="BaseResultMap" type="com.omelette.musicshopbackend.domain.OrderItem">
+            <id property="id" column="id" />
+            <result property="orderId" column="order_id" />
+            <result property="productId" column="product_id" />
+            <result property="title" column="title" />
+            <result property="artist" column="artist" />
+            <result property="price" column="price" />
+            <result property="quantity" column="quantity" />
+            <result property="subtotal" column="subtotal" />
+            <result property="createdAt" column="created_at" />
+            <result property="isDeleted" column="is_deleted" />
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id,order_id,product_id,title,artist,price,quantity,subtotal,created_at,is_deleted
+    </sql>
+</mapper>
