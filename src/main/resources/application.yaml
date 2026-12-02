@@ -1,0 +1,21 @@
+spring:
+  application:
+    name: music-shop-backend
+
+  # 数据源配置（MySQL）
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # 数据库名默认写为 music_shop，请按实际创建的库名修改
+    url: jdbc:mysql://localhost:3306/music_shop?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    username: root
+    password: 123456
+
+  # 数据库初始化脚本：指向 resources 下的 create_table.sql
+  sql:
+    init:
+      # 非嵌入式数据库（MySQL）默认不执行初始化，需显式设为 always 才会执行
+      mode: always
+      schema-locations: classpath:create_table.sql
+      encoding: UTF-8
+      # 建表脚本含 DROP TABLE IF EXISTS，脚本本身可重复执行；设为 false 以便出错时及时暴露
+      continue-on-error: false
