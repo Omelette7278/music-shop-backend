@@ -10,6 +10,14 @@ spring:
     username: root
     password: 123456
 
+  # Redis 配置（登录失败计数 Rate Limit 使用）
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      database: 0
+      timeout: 3s
+
   # 数据库初始化脚本：指向 resources 下的 create_table.sql
   sql:
     init:
