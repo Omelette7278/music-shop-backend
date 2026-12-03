@@ -81,6 +81,12 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
     private static final Set<String> VALID_STATUSES = Set.of(
             STATUS_PENDING_PAYMENT, STATUS_PAID, STATUS_SHIPPED, STATUS_COMPLETED, STATUS_CANCELED);
 
+    /** 待支付订单支付超时时长（分钟），超过该时长未支付将自动取消并回补库存 */
+    private static final long PAYMENT_TIMEOUT_MINUTES = 10;
+
+    /** 待支付订单支付超时时长（毫秒），用于计算支付截止时间与扫描超时订单 */
+    private static final long PAYMENT_TIMEOUT_MILLIS = PAYMENT_TIMEOUT_MINUTES * 60_000L;
+
     /** 商品状态：在售（下单扣库存条件之一） */
     private static final String PRODUCT_STATUS_ON_SALE = "ON_SALE";
 
@@ -251,7 +257,8 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             productCacheService.evict(productId);
         }
 
-        List<OrderVO> orderVOs = createdOrders.stream().map(OrderVO::from).collect(Collectors.toList());
+        // 附带支付截止时间，供前端展示「请尽快支付」倒计时提醒（超时未支付将自动取消并回补库存）
+        List<OrderVO> orderVOs = createdOrders.stream().map(this::toOrderVO).collect(Collectors.toList());
         OrderCreateResultVO result = new OrderCreateResultVO();
         result.setOrders(orderVOs);
         result.setCount(orderVOs.size());
@@ -303,7 +310,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
         IPage<Order> result = page(pageParam, wrapper);
 
         List<OrderVO> list = result.getRecords().stream()
-                .map(OrderVO::from)
+                .map(this::toOrderVO)
                 .collect(Collectors.toList());
         return PageResult.of(list, result.getTotal(), currentPage, size);
     }
@@ -437,28 +444,40 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
         }
 
-        List<OrderItem> items = orderItemService.list(
-                new LambdaQueryWrapper<OrderItem>().eq(OrderItem::getOrderId, orderId));
-
-        // 原子流转状态（PENDING_PAYMENT -> CANCELED），防止并发重复取消导致库存重复回补
-        if (!updateStatusIf(orderId, STATUS_PENDING_PAYMENT, STATUS_CANCELED)) {
+        // 原子流转状态并回补库存；并发下若订单已被支付/取消则返回 false，避免库存重复回补
+        if (!cancelAndRestock(orderId)) {
             throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
         }
 
-        // 下单时已预扣库存，取消需回补库存
-        Set<BigInteger> affectedProductIds = items.stream()
-                .map(OrderItem::getProductId)
-                .collect(Collectors.toSet());
-        for (OrderItem item : items) {
-            restock(item.getProductId(), item.getQuantity());
-        }
-
-        // 库存回补影响商品列表/详情，失效对应商品缓存（fail-safe，失败不影响核心事务）
-        for (BigInteger productId : affectedProductIds) {
-            productCacheService.evict(productId);
-        }
-
         return buildOrderDetail(getById(orderId));
+    }
+
+    /**
+     * 自动取消超时未支付的订单并回补库存。
+     *
+     * <p>扫描 {@code PENDING_PAYMENT} 且下单时间早于「当前时间 - 支付超时时长」的订单，
+     * 逐单原子流转为 {@code CANCELED} 并回补下单时预扣的库存。与 {@link #cancelOrder} 复用
+     * 同一套原子流转逻辑（{@link #cancelAndRestock}），避免与并发支付/取消竞争导致库存重复回补。
+     *
+     * @return 本次成功自动取消（并回补库存）的订单数量
+     */
+    @Transactional
+    @Override
+    public int cancelExpiredOrders() {
+        // 支付截止时间：下单早于该时间仍未支付的订单视为超时
+        Date deadline = new Date(System.currentTimeMillis() - PAYMENT_TIMEOUT_MILLIS);
+        List<Order> expiredOrders = list(new LambdaQueryWrapper<Order>()
+                .eq(Order::getStatus, STATUS_PENDING_PAYMENT)
+                .lt(Order::getCreatedAt, deadline));
+
+        int canceled = 0;
+        for (Order order : expiredOrders) {
+            // 逐单原子取消并回补库存；返回 false 说明已被并发支付/取消，跳过不重复回补
+            if (cancelAndRestock(order.getId())) {
+                canceled++;
+            }
+        }
+        return canceled;
     }
 
     /**
@@ -549,6 +568,66 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
     }
 
     /**
+     * 原子地取消待支付订单并回补库存（下单时已预扣）。
+     *
+     * <p>使用条件更新 {@code PENDING_PAYMENT -> CANCELED} 抢占状态流转，只有抢占成功的一方
+     * 才回补库存，从而避免与并发支付/取消竞争导致库存重复回补或漏补。
+     *
+     * @param orderId 订单ID
+     * @return 状态流转成功（并回补库存）返回 true；订单已非待支付返回 false
+     */
+    private boolean cancelAndRestock(BigInteger orderId) {
+        List<OrderItem> items = orderItemService.list(
+                new LambdaQueryWrapper<OrderItem>().eq(OrderItem::getOrderId, orderId));
+
+        // 原子流转状态（PENDING_PAYMENT -> CANCELED），失败说明订单已被支付/取消
+        if (!updateStatusIf(orderId, STATUS_PENDING_PAYMENT, STATUS_CANCELED)) {
+            return false;
+        }
+
+        // 回补下单时预扣的库存
+        Set<BigInteger> affectedProductIds = items.stream()
+                .map(OrderItem::getProductId)
+                .collect(Collectors.toSet());
+        for (OrderItem item : items) {
+            restock(item.getProductId(), item.getQuantity());
+        }
+
+        // 库存回补影响商品列表/详情，失效对应商品缓存（fail-safe，失败不影响核心事务）
+        for (BigInteger productId : affectedProductIds) {
+            productCacheService.evict(productId);
+        }
+        return true;
+    }
+
+    /**
+     * 将订单实体转换为列表项视图对象，并附带支付截止时间。
+     *
+     * <p>支付截止时间用于前端展示「请尽快支付」倒计时提醒，超时未支付将由定时任务自动取消并回补库存。
+     *
+     * @param order 订单实体
+     * @return 订单列表项视图对象（含支付截止时间）
+     */
+    private OrderVO toOrderVO(Order order) {
+        OrderVO vo = OrderVO.from(order);
+        vo.setPayDeadline(computePayDeadline(order.getCreatedAt()));
+        return vo;
+    }
+
+    /**
+     * 计算订单支付截止时间：下单时间 + 支付超时时长（10 分钟）。
+     *
+     * @param createdAt 下单时间
+     * @return 支付截止时间；下单时间为空时返回 null
+     */
+    private Date computePayDeadline(Date createdAt) {
+        if (createdAt == null) {
+            return null;
+        }
+        return new Date(createdAt.getTime() + PAYMENT_TIMEOUT_MILLIS);
+    }
+
+    /**
      * 聚合订单详情：订单主表 + 明细 + 买卖家摘要。
      *
      * @param order 订单实体
@@ -565,7 +644,10 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
         User buyer = order.getBuyerId() == null ? null : userService.getById(order.getBuyerId());
         User seller = order.getSellerId() == null ? null : userService.getById(order.getSellerId());
 
-        return OrderDetailVO.of(order, buyer, seller, itemVOs);
+        OrderDetailVO detail = OrderDetailVO.of(order, buyer, seller, itemVOs);
+        // 附带支付截止时间，供前端展示「请尽快支付」倒计时提醒
+        detail.setPayDeadline(computePayDeadline(order.getCreatedAt()));
+        return detail;
     }
 
     /**

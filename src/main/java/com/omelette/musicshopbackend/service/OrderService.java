@@ -83,4 +83,14 @@ public interface OrderService extends IService<Order> {
      * @return 更新后的订单详情
      */
     OrderDetailVO cancelOrder(BigInteger userId, BigInteger orderId);
+
+    /**
+     * 自动取消超时未支付的订单并回补库存（由定时任务调用）。
+     *
+     * <p>扫描 {@code PENDING_PAYMENT} 且下单超过支付超时时长（10 分钟）仍未支付的订单，
+     * 逐单原子流转为 {@code CANCELED} 并回补下单时预扣的库存，避免长期未支付订单占用库存。
+     *
+     * @return 本次成功自动取消（并回补库存）的订单数量
+     */
+    int cancelExpiredOrders();
 }

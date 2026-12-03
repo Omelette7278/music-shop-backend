@@ -42,6 +42,9 @@ public class OrderDetailVO {
     /** 下单时间 */
     private Date createdAt;
 
+    /** 支付截止时间（下单时间 + 10 分钟），用于前端展示「请尽快支付」倒计时提醒；超时未支付将自动取消并回补库存 */
+    private Date payDeadline;
+
     /** 订单明细列表（商品快照） */
     private List<OrderItemVO> items;
 
