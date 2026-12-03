@@ -22,7 +22,7 @@ spring:
   sql:
     init:
       # 非嵌入式数据库（MySQL）默认不执行初始化，需显式设为 always 才会执行
-      mode: always
+      # mode: always
       schema-locations: classpath:create_table.sql
       encoding: UTF-8
       # 建表脚本含 DROP TABLE IF EXISTS，脚本本身可重复执行；设为 false 以便出错时及时暴露

@@ -2,6 +2,7 @@ package com.omelette.musicshopbackend.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.omelette.musicshopbackend.common.BusinessException;
+import com.omelette.musicshopbackend.common.RequireLogin;
 import com.omelette.musicshopbackend.common.Response;
 import com.omelette.musicshopbackend.domain.User;
 import com.omelette.musicshopbackend.dto.LoginRequest;
@@ -21,7 +22,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigInteger;
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
+import java.time.LocalDateTime;
 
 /**
  * 认证控制器，提供注册、登录、登出、查询当前用户四个接口。
@@ -33,9 +35,6 @@ import java.util.concurrent.TimeUnit;
 @RestController
 @RequestMapping("/auth")
 public class AuthController {
-
-    /** session 中存放已登录用户 ID 的属性名 */
-    private static final String SESSION_KEY_USER_ID = "userId";
 
     /** Redis 登录失败计数 key 前缀，完整 key 形如 login:fail:{username} */
     private static final String LOGIN_FAIL_KEY_PREFIX = "login:fail:";
@@ -158,9 +157,10 @@ public class AuthController {
             throw new BusinessException(40101, "用户名或密码错误");
         }
 
-        // 登录成功：清除失败计数，并在 session 中记录用户 ID
+        // 登录成功：清除失败计数，并在 session 中记录用户 ID 与本次登录时间
         stringRedisTemplate.delete(failKey);
-        session.setAttribute(SESSION_KEY_USER_ID, user.getId());
+        session.setAttribute(UserUtils.SESSION_KEY_USER_ID, user.getId());
+        session.setAttribute(UserUtils.SESSION_KEY_LOGIN_TIME, LocalDateTime.now());
 
         return Response.ok(UserVO.from(user));
     }
@@ -183,27 +183,21 @@ public class AuthController {
     /**
      * 查询当前登录用户接口：按 session 中保存的用户 ID 查询本人完整信息。
      *
+     * <p>通过 {@link RequireLogin} 注解声明需要登录，鉴权由 {@code AuthInterceptor} 完成，
+     * 方法内无需再重复判断是否登录。
+     *
      * @param session 当前会话
      * @return 本人完整信息（含 email）
      */
+    @RequireLogin
     @GetMapping("/me")
     public Response<SelfVO> me(HttpSession session) {
-        Object userId = session.getAttribute(SESSION_KEY_USER_ID);
-        if (userId == null) {
-            throw new BusinessException(40100, "未登录或会话已过期");
-        }
-
-        User user;
-        try {
-            user = userService.getById((BigInteger) userId);
-        } catch (ClassCastException e) {
-            // session 中存储的类型异常，视为无效登录态
-            throw new BusinessException(40100, "未登录或会话已过期");
-        }
+        // 拦截器已保证登录，session 中必然存在用户 ID（由登录接口写入）
+        BigInteger userId = (BigInteger) session.getAttribute(UserUtils.SESSION_KEY_USER_ID);
+        User user = userService.getById(userId);
         if (user == null) {
             throw new BusinessException(40100, "未登录或会话已过期");
         }
-
         return Response.ok(SelfVO.from(user));
     }
 
@@ -247,7 +241,7 @@ public class AuthController {
         Long count = stringRedisTemplate.opsForValue().increment(key);
         long newCount = count == null ? 0L : count;
         if (newCount == 1L) {
-            stringRedisTemplate.expire(key, FAIL_WINDOW_MINUTES, TimeUnit.MINUTES);
+            stringRedisTemplate.expire(key, Duration.ofMinutes(FAIL_WINDOW_MINUTES));
         }
         return newCount;
     }

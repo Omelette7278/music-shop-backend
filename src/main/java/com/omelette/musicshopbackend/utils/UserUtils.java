@@ -9,6 +9,12 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
  */
 public class UserUtils {
 
+    /** session 中存放已登录用户 ID 的属性名（登录接口写入、鉴权拦截器读取） */
+    public static final String SESSION_KEY_USER_ID = "userId";
+
+    /** session 中存放用户登录时间的属性名（登录接口写入、会话有效期拦截器校验并刷新） */
+    public static final String SESSION_KEY_LOGIN_TIME = "loginTime";
+
     /**
      * BCrypt 加密器。
      *
