@@ -8,6 +8,7 @@ import com.omelette.musicshopbackend.domain.User;
 import com.omelette.musicshopbackend.dto.LoginRequest;
 import com.omelette.musicshopbackend.dto.RegisterRequest;
 import com.omelette.musicshopbackend.service.UserService;
+import com.omelette.musicshopbackend.utils.StringUtils;
 import com.omelette.musicshopbackend.utils.UserUtils;
 import com.omelette.musicshopbackend.vo.SelfVO;
 import com.omelette.musicshopbackend.vo.UserVO;
@@ -80,10 +81,10 @@ public class AuthController {
     @PostMapping("/register")
     public Response<UserVO> register(@RequestBody RegisterRequest request) {
         // 去除首尾空白，空白字符串视为未填写
-        String username = trimToNull(request.getUsername());
+        String username = StringUtils.trimToNull(request.getUsername());
         String password = request.getPassword();
-        String nickname = trimToNull(request.getNickname());
-        String email = trimToNull(request.getEmail());
+        String nickname = StringUtils.trimToNull(request.getNickname());
+        String email = StringUtils.trimToNull(request.getEmail());
 
         validateRegister(username, password, nickname, email);
 
@@ -127,7 +128,7 @@ public class AuthController {
      */
     @PostMapping("/login")
     public Response<UserVO> login(@RequestBody LoginRequest request, HttpSession session) {
-        String username = trimToNull(request.getUsername());
+        String username = StringUtils.trimToNull(request.getUsername());
         String password = request.getPassword();
 
         if (username == null) {
@@ -258,16 +259,5 @@ public class AuthController {
         } catch (NumberFormatException e) {
             return 0;
         }
-    }
-
-    /**
-     * 去除字符串首尾空白，空白字符串返回 null。
-     */
-    private String trimToNull(String value) {
-        if (value == null) {
-            return null;
-        }
-        String trimmed = value.trim();
-        return trimmed.isEmpty() ? null : trimmed;
     }
 }

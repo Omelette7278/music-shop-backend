@@ -13,6 +13,7 @@ import com.omelette.musicshopbackend.domain.User;
 import com.omelette.musicshopbackend.dto.UpdateProfileRequest;
 import com.omelette.musicshopbackend.mapper.ProductMapper;
 import com.omelette.musicshopbackend.service.UserService;
+import com.omelette.musicshopbackend.utils.StringUtils;
 import com.omelette.musicshopbackend.utils.UserUtils;
 import com.omelette.musicshopbackend.vo.ProductVO;
 import com.omelette.musicshopbackend.vo.SelfVO;
@@ -113,8 +114,9 @@ public class UserController {
         int currentPage = Math.max(page, 1);
         int size = Math.min(Math.max(pageSize, 1), MAX_PAGE_SIZE);
 
-        // 被查看的用户不存在时返回 404，与 GET /users/{id} 行为保持一致
-        if (userService.getById(id) == null) {
+        // 被查看的用户不存在时返回 404，与 GET /users/{id} 行为保持一致；同时复用该用户作为商品卖家摘要
+        User seller = userService.getById(id);
+        if (seller == null) {
             throw new BusinessException(CODE_USER_NOT_FOUND, "用户不存在");
         }
 
@@ -140,7 +142,7 @@ public class UserController {
         IPage<Product> result = productMapper.selectPage(pageParam, wrapper);
 
         List<ProductVO> list = result.getRecords().stream()
-                .map(ProductVO::from)
+                .map(p -> ProductVO.from(p, seller))
                 .collect(Collectors.toList());
         return Response.ok(PageResult.of(list, result.getTotal(), currentPage, size));
     }
@@ -167,7 +169,7 @@ public class UserController {
         }
 
         // 昵称必填，去除首尾空白后校验长度
-        String nickname = trimToNull(request.getNickname());
+        String nickname = StringUtils.trimToNull(request.getNickname());
         if (nickname == null) {
             throw new BusinessException(CODE_BAD_REQUEST, "昵称不能为空");
         }
@@ -188,7 +190,7 @@ public class UserController {
         }
 
         // avatar 可选：未提供或空串保持不变；提供则校验并更新
-        String avatar = trimToNull(request.getAvatar());
+        String avatar = StringUtils.trimToNull(request.getAvatar());
         if (avatar != null && avatar.length() > AVATAR_MAX_LENGTH) {
             throw new BusinessException(CODE_BAD_REQUEST, "头像长度不能超过 " + AVATAR_MAX_LENGTH + " 个字符");
         }
@@ -211,16 +213,5 @@ public class UserController {
             throw new BusinessException(CODE_UNAUTHORIZED, "未登录或会话已过期");
         }
         return Response.ok(SelfVO.from(updated));
-    }
-
-    /**
-     * 去除字符串首尾空白，空白字符串返回 null。
-     */
-    private String trimToNull(String value) {
-        if (value == null) {
-            return null;
-        }
-        String trimmed = value.trim();
-        return trimmed.isEmpty() ? null : trimmed;
     }
 }
