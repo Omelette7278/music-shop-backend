@@ -163,7 +163,7 @@ public class ProductController {
         BigDecimal maxP = parseOptionalPrice(maxPrice);
 
         // 构造列表缓存 key（基于归一化后的查询参数）
-        String cacheKey = buildListCacheKey(kw, g, minP, maxP, minYear, maxYear, normalizedSort, currentPage, size);
+        String cacheKey = StringUtils.buildListCacheKey(kw, g, minP, maxP, minYear, maxYear, normalizedSort, currentPage, size);
 
         // Cache-Aside：先读缓存，命中直接返回
         PageResult<ProductVO> cached = productCacheService.getList(cacheKey);
@@ -547,22 +547,6 @@ public class ProductController {
     }
 
     /**
-     * 构造列表缓存 key 后缀：对归一化后的查询参数做 MD5（UUID v3 基于 MD5），
-     * 使用不可见分隔符避免参数内容之间的歧义碰撞。
-     */
-    private String buildListCacheKey(String keyword, String genre, BigDecimal minPrice, BigDecimal maxPrice,
-            Integer minYear, Integer maxYear, String sort, int page, int pageSize) {
-        String canonical = String.join("\u001F",
-                nvl(keyword), nvl(genre),
-                minPrice == null ? "" : minPrice.toPlainString(),
-                maxPrice == null ? "" : maxPrice.toPlainString(),
-                nvl(minYear), nvl(maxYear),
-                nvl(sort),
-                String.valueOf(page), String.valueOf(pageSize));
-        return UUID.nameUUIDFromBytes(canonical.getBytes(StandardCharsets.UTF_8)).toString();
-    }
-
-    /**
      * 读取当前登录用户 ID（不新建 session）。
      *
      * @param request 当前请求
@@ -576,10 +560,4 @@ public class ProductController {
         return (BigInteger) session.getAttribute(UserUtils.SESSION_KEY_USER_ID);
     }
 
-    /**
-     * null 转空字符串，用于缓存 key 拼接。
-     */
-    private String nvl(Object value) {
-        return value == null ? "" : String.valueOf(value);
-    }
 }

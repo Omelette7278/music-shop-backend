@@ -1,5 +1,10 @@
 package com.omelette.musicshopbackend.utils;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
 /**
  * 通用字符串工具类。
  *
@@ -25,5 +30,25 @@ public class StringUtils {
         }
         String trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /**
+     * 构造列表缓存 key 后缀：对归一化后的查询参数做 MD5（UUID v3 基于 MD5），
+     * 使用不可见分隔符避免参数内容之间的歧义碰撞。
+     */
+    public static String buildListCacheKey(Object... objs) {
+        List<String> objString = new ArrayList<>();
+        for (Object o : objs) {
+            objString.add(nvl(o));
+        }
+        String canonical = String.join("\u001F", objString.toArray(new String[0]));
+        return UUID.nameUUIDFromBytes(canonical.getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    /**
+     * null 转空字符串，用于缓存 key 拼接。
+     */
+    public static String nvl(Object obj) {
+        return (obj == null) ? "" : String.valueOf(obj);
     }
 }
