@@ -277,9 +277,51 @@
 
 响应 `data`：更新后的 `ProductDetailVO`。仅本人商品可操作，否则 `40301`；状态取值非法返回 `40001`。
 
+
+
+### 4.3 购物车
+
+#### `GET /cart` 查看购物车
+
+响应 `data`（`CartVO`）：
+
+```json
+{
+  "items": [
+    {
+      "id": 1, "productId": 1, "title": "贝多芬第九交响曲", "artist": "柏林爱乐",
+      "cover": "https://...", "price": "59.00", "quantity": 2,
+      "stock": 2, "subtotal": "118.00"
+    }
+  ],
+  "totalQuantity": 2,
+  "totalAmount": "118.00"
+}
+```
+
+#### `POST /cart/items` 加入购物车
+
+请求体：`{ "productId": 1, "quantity": 2 }`
+
+响应 `data`：加购后的完整 `CartVO`。
+
+> 业务规则：同一用户对同一商品仅一条记录（`UNIQUE(user_id, product_id)`），重复加购数量**合并**；合并后数量超库存则 `40902` 拦截。
+
+#### `PUT /cart/items/{id}` 修改数量
+
+请求体：`{ "quantity": 3 }`（≥ 1，且 ≤ 当前库存）。
+
+响应 `data`：更新后的 `CartVO`。
+
+#### `DELETE /cart/items/{id}` 删除条目
+
+无请求体。响应 `data = null`（删除后其余条目仍在）。
+
+
+
 ### 4.4 订单 `/orders`
 
-#### `POST /orders` 结算下单（拆单）
+#### `POST /orders` 
 
 请求体（`OrderCreateRequest`）：
 

@@ -21,8 +21,11 @@ import com.omelette.musicshopbackend.vo.OrderDetailVO;
 import com.omelette.musicshopbackend.vo.OrderItemVO;
 import com.omelette.musicshopbackend.vo.OrderVO;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -62,6 +65,9 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
     /** 购物车为空业务码（40904 -> HTTP 409） */
     private static final int CODE_CART_EMPTY = 40904;
 
+    /** 服务器内部错误业务码（50000 -> HTTP 500），订单号重试耗尽时返回 */
+    private static final int CODE_INTERNAL_ERROR = 50000;
+
     /** 订单状态：待支付 */
     private static final String STATUS_PENDING_PAYMENT = "PENDING_PAYMENT";
 
@@ -96,6 +102,15 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
     /** 订单角色：卖家（我卖出的） */
     private static final String ROLE_SELLER = "seller";
 
+    /** 操作者：买家（支付/确认收货/取消等由买家发起的状态流转） */
+    private static final String OPERATOR_BUYER = "buyer";
+
+    /** 操作者：卖家（发货由卖家发起） */
+    private static final String OPERATOR_SELLER = "seller";
+
+    /** 操作者：系统（支付超时自动取消等由系统发起） */
+    private static final String OPERATOR_SYSTEM = "system";
+
     /** 收货地址最大长度，与 orders 表 address 列定义一致 */
     private static final int ADDRESS_MAX_LENGTH = 255;
 
@@ -107,6 +122,9 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
 
     /** 订单号随机后缀长度 */
     private static final int ORDER_NO_SUFFIX_LENGTH = 6;
+
+    /** 订单号唯一索引冲突时重新生成并重试的最大次数 */
+    private static final int ORDER_NO_MAX_RETRIES = 5;
 
     /** 订单号时间前缀格式（yyyyMMddHHmmss），如 "20261116130000" */
     private static final DateTimeFormatter ORDER_NO_TIME_FORMATTER =
@@ -180,6 +198,13 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             if (!productMap.containsKey(item.getProductId())) {
                 throw new BusinessException(CODE_STOCK_NOT_ENOUGH, "库存不足");
             }
+            // TODO: 检查这段逻辑是否合理, 可去
+            else {
+                Product p = productMap.get(item.getProductId());
+                if (!p.getStatus().equals("ON_SALE")) {
+                    throw new BusinessException(CODE_STOCK_NOT_ENOUGH, "库存不足");
+                }
+            }
         }
 
         // 按卖家分组：每个卖家生成一张订单
@@ -234,7 +259,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             order.setTotalAmount(totalAmount);
 
             // 先插入订单取得自增 ID，再回填明细的 order_id
-            save(order);
+            saveOrderWithUniqueOrderNo(order);
             for (OrderItem orderItem : orderItems) {
                 orderItem.setOrderId(order.getId());
             }
@@ -252,10 +277,8 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
         // 成功创建后清空对应购物车条目（@TableLogic 逻辑删除）
         cartItemService.removeByIds(cartItemIdsToRemove);
 
-        // 下单已预扣库存，失效对应商品缓存（fail-safe，失败不影响核心事务）
-        for (BigInteger productId : affectedProductIds) {
-            productCacheService.evict(productId);
-        }
+        // 下单已预扣库存，失效对应商品缓存（推迟到事务提交后，fail-safe，失败不影响核心事务）
+        evictProductCacheAfterCommit(affectedProductIds);
 
         // 附带支付截止时间，供前端展示「请尽快支付」倒计时提醒（超时未支付将自动取消并回补库存）
         List<OrderVO> orderVOs = createdOrders.stream().map(this::toOrderVO).collect(Collectors.toList());
@@ -358,7 +381,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
                 new LambdaQueryWrapper<OrderItem>().eq(OrderItem::getOrderId, orderId));
 
         // 原子流转状态（PENDING_PAYMENT -> PAID），防止并发重复支付导致销量重复累计
-        if (!updateStatusIf(orderId, STATUS_PENDING_PAYMENT, STATUS_PAID)) {
+        if (!updateStatusIf(orderId, STATUS_PENDING_PAYMENT, STATUS_PAID, OPERATOR_BUYER)) {
             throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
         }
 
@@ -370,10 +393,8 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             increaseSales(item.getProductId(), item.getQuantity());
         }
 
-        // 销量变化影响商品列表/详情，失效对应商品缓存（fail-safe，失败不影响核心事务）
-        for (BigInteger productId : affectedProductIds) {
-            productCacheService.evict(productId);
-        }
+        // 销量变化影响商品列表/详情，失效对应商品缓存（推迟到事务提交后，fail-safe）
+        evictProductCacheAfterCommit(affectedProductIds);
 
         return buildOrderDetail(getById(orderId));
     }
@@ -385,6 +406,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
      * @param orderId 订单ID
      * @return 更新后的订单详情
      */
+    @Transactional
     @Override
     public OrderDetailVO shipOrder(BigInteger userId, BigInteger orderId) {
         Order order = requireOrder(orderId);
@@ -396,7 +418,10 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
         if (!STATUS_PAID.equals(order.getStatus())) {
             throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
         }
-        updateStatus(orderId, STATUS_SHIPPED);
+        // 原子流转状态（PAID -> SHIPPED），防止并发重复发货
+        if (!updateStatusIf(orderId, STATUS_PAID, STATUS_SHIPPED, OPERATOR_SELLER)) {
+            throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
+        }
         return buildOrderDetail(getById(orderId));
     }
 
@@ -407,6 +432,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
      * @param orderId 订单ID
      * @return 更新后的订单详情
      */
+    @Transactional
     @Override
     public OrderDetailVO confirmOrder(BigInteger userId, BigInteger orderId) {
         Order order = requireOrder(orderId);
@@ -418,7 +444,10 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
         if (!STATUS_SHIPPED.equals(order.getStatus())) {
             throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
         }
-        updateStatus(orderId, STATUS_COMPLETED);
+        // 原子流转状态（SHIPPED -> COMPLETED），防止并发重复确认
+        if (!updateStatusIf(orderId, STATUS_SHIPPED, STATUS_COMPLETED, OPERATOR_BUYER)) {
+            throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
+        }
         return buildOrderDetail(getById(orderId));
     }
 
@@ -445,7 +474,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
         }
 
         // 原子流转状态并回补库存；并发下若订单已被支付/取消则返回 false，避免库存重复回补
-        if (!cancelAndRestock(orderId)) {
+        if (!cancelAndRestock(orderId, OPERATOR_BUYER)) {
             throw new BusinessException(CODE_STATUS_CONFLICT, "订单状态不允许该操作");
         }
 
@@ -473,7 +502,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
         int canceled = 0;
         for (Order order : expiredOrders) {
             // 逐单原子取消并回补库存；返回 false 说明已被并发支付/取消，跳过不重复回补
-            if (cancelAndRestock(order.getId())) {
+            if (cancelAndRestock(order.getId(), OPERATOR_SYSTEM)) {
                 canceled++;
             }
         }
@@ -495,18 +524,6 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
     }
 
     /**
-     * 更新订单状态（仅状态字段，不动其它列）。
-     *
-     * @param orderId      订单ID
-     * @param targetStatus 目标状态
-     */
-    private void updateStatus(BigInteger orderId, String targetStatus) {
-        LambdaUpdateWrapper<Order> wrapper = new LambdaUpdateWrapper<>();
-        wrapper.eq(Order::getId, orderId).set(Order::getStatus, targetStatus);
-        update(wrapper);
-    }
-
-    /**
      * 原子地按前置状态流转订单状态，返回是否更新成功（0 行表示前置状态不满足）。
      *
      * <p>用于支付/取消等会连带改动商品库存/销量的动作，通过条件更新防止并发重复执行
@@ -517,12 +534,18 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
      * @param toStatus   目标状态
      * @return 更新成功返回 true；前置状态不满足返回 false
      */
-    private boolean updateStatusIf(BigInteger orderId, String fromStatus, String toStatus) {
-        LambdaUpdateWrapper<Order> wrapper = new LambdaUpdateWrapper<>();
-        wrapper.eq(Order::getId, orderId)
-                .eq(Order::getStatus, fromStatus)
-                .set(Order::getStatus, toStatus);
-        return update(wrapper);
+    private boolean updateStatusIf(BigInteger orderId, String fromStatus, String toStatus, String operator) {
+        // 设置操作者会话变量，供 order_log 触发器读取；需与下方 UPDATE 处于同一事务/连接
+        baseMapper.setOrderOperator(operator);
+        try {
+            LambdaUpdateWrapper<Order> wrapper = new LambdaUpdateWrapper<>();
+            wrapper.eq(Order::getId, orderId)
+                    .eq(Order::getStatus, fromStatus)
+                    .set(Order::getStatus, toStatus);
+            return update(wrapper);
+        } finally {
+            baseMapper.clearOrderOperator();
+        }
     }
 
     /**
@@ -573,15 +596,16 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
      * <p>使用条件更新 {@code PENDING_PAYMENT -> CANCELED} 抢占状态流转，只有抢占成功的一方
      * 才回补库存，从而避免与并发支付/取消竞争导致库存重复回补或漏补。
      *
-     * @param orderId 订单ID
+     * @param orderId  订单ID
+     * @param operator 操作者（buyer / system），写入 order_log
      * @return 状态流转成功（并回补库存）返回 true；订单已非待支付返回 false
      */
-    private boolean cancelAndRestock(BigInteger orderId) {
+    private boolean cancelAndRestock(BigInteger orderId, String operator) {
         List<OrderItem> items = orderItemService.list(
                 new LambdaQueryWrapper<OrderItem>().eq(OrderItem::getOrderId, orderId));
 
         // 原子流转状态（PENDING_PAYMENT -> CANCELED），失败说明订单已被支付/取消
-        if (!updateStatusIf(orderId, STATUS_PENDING_PAYMENT, STATUS_CANCELED)) {
+        if (!updateStatusIf(orderId, STATUS_PENDING_PAYMENT, STATUS_CANCELED, operator)) {
             return false;
         }
 
@@ -593,11 +617,42 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             restock(item.getProductId(), item.getQuantity());
         }
 
-        // 库存回补影响商品列表/详情，失效对应商品缓存（fail-safe，失败不影响核心事务）
-        for (BigInteger productId : affectedProductIds) {
-            productCacheService.evict(productId);
-        }
+        // 库存回补影响商品列表/详情，失效对应商品缓存（推迟到事务提交后，fail-safe）
+        evictProductCacheAfterCommit(affectedProductIds);
         return true;
+    }
+
+    /**
+     * 在事务提交后失效商品缓存（写 DB → 提交 → 再 evict）。
+     *
+     * <p>下单预扣库存 / 支付累计销量 / 取消回补库存均发生在事务内，若在提交前就失效缓存，
+     * 会留下「版本已 +1、但 DB 尚未提交」的窗口：并发读可回源到未提交前的旧值并写回缓存
+     * （详见 Process.md 3.1.8）。因此把失效动作推迟到事务提交之后执行；事务回滚则跳过
+     * （此时缓存无需失效，仍与回滚后的 DB 一致）。
+     *
+     * @param productIds 受影响商品 ID 集合
+     */
+    private void evictProductCacheAfterCommit(Set<BigInteger> productIds) {
+        if (productIds == null || productIds.isEmpty()) {
+            return;
+        }
+        // 注册同步前先做快照，避免集合在事务提交前被外部修改
+        List<BigInteger> snapshot = new ArrayList<>(productIds);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    for (BigInteger productId : snapshot) {
+                        productCacheService.evict(productId);
+                    }
+                }
+            });
+        } else {
+            // 防御性分支：无活动事务时立即失效（正常业务路径不会走到这里）
+            for (BigInteger productId : snapshot) {
+                productCacheService.evict(productId);
+            }
+        }
     }
 
     /**
@@ -665,6 +720,31 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             suffix.append(ORDER_NO_CHARS.charAt(ThreadLocalRandom.current().nextInt(ORDER_NO_CHARS.length())));
         }
         return timestamp + suffix;
+    }
+
+    /**
+     * 保存订单，订单号唯一索引冲突时重新生成订单号并重试。
+     *
+     * <p>订单号由时间戳（yyyyMMddHHmmss）+ 6 位随机大写字母数字后缀组成，同一秒高并发下
+     * 存在极小概率碰撞，数据库 {@code uk_order_no} 唯一索引兜底。此处捕获
+     * {@link DuplicateKeyException} 后重新生成订单号重试（MySQL 唯一键冲突仅回滚当前语句，
+     * 事务仍可继续）。重试耗尽则抛出业务异常，避免向客户端暴露 500。
+     *
+     * @param order 待保存的订单主表实体（保存成功后其自增 ID 会被回填）
+     */
+    private void saveOrderWithUniqueOrderNo(Order order) {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                save(order);
+                return;
+            } catch (DuplicateKeyException e) {
+                if (attempt + 1 >= ORDER_NO_MAX_RETRIES) {
+                    throw new BusinessException(CODE_INTERNAL_ERROR, "订单创建失败，请稍后重试");
+                }
+                // 订单号碰撞（极小概率），重新生成后再试
+                order.setOrderNo(generateOrderNo());
+            }
+        }
     }
 
 }

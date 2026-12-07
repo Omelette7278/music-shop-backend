@@ -129,3 +129,16 @@ CREATE TABLE order_log (
                            PRIMARY KEY (id),
                            KEY idx_order_log_order (order_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='订单状态流转审计日志（触发器写入）';
+
+-- 订单状态流转审计日志触发器：orders 表 status 发生变化时，自动写入 order_log。
+-- 操作者（operator）由应用在改动 status 前，于同一连接/事务内设置会话变量 @order_operator
+-- （取值 'buyer' / 'seller' / 'system'）；触发器读取之，未设置则记为 'unknown'。
+-- 注意：为兼容 Spring SQL init / JDBC（不支持 DELIMITER 与 BEGIN...END），此处写成单语句触发器。
+DROP TRIGGER IF EXISTS trg_orders_status_log;
+CREATE TRIGGER trg_orders_status_log
+    AFTER UPDATE ON orders
+    FOR EACH ROW
+    INSERT INTO order_log (order_id, from_status, to_status, operator)
+    SELECT NEW.id, OLD.status, NEW.status, IFNULL(@order_operator, 'unknown')
+    FROM DUAL
+    WHERE OLD.status <> NEW.status;
