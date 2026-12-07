@@ -77,6 +77,12 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product>
     /** 售价上限（对应 DECIMAL(10,2) 的最大值，避免数据库溢出） */
     private static final BigDecimal PRICE_MAX = new BigDecimal("99999999.99");
 
+    /** 击穿防护：缓存重建期间等待重试读缓存的次数 */
+    private static final int REBUILD_RETRY_TIMES = 3;
+
+    /** 击穿防护：每次重试读缓存的等待间隔（毫秒） */
+    private static final long REBUILD_RETRY_INTERVAL_MILLIS = 50L;
+
     /** 用户业务服务（用于批量查询卖家信息） */
     @Autowired
     private UserService userService;
@@ -127,48 +133,31 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product>
         // 构造列表缓存 key（基于归一化后的查询参数）
         String cacheKey = StringUtils.buildListCacheKey(kw, g, minP, maxP, minYear, maxYear, normalizedSort, currentPage, size);
 
-        // Cache-Aside：先读缓存，命中直接返回
+        // Cache-Aside：先读缓存，命中直接返回（空结果也会被缓存，抵御穿透）
         PageResult<ProductVO> cached = productCacheService.getList(cacheKey);
         if (cached != null) {
             return cached;
         }
-        // 回源前记录列表缓存全局版本号，用于 CAS 回填（避免回源旧值覆盖并发写的新值）
-        long version = productCacheService.getListVersion();
 
-        // 构造查询条件：仅返回在售商品
-        LambdaQueryWrapper<Product> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(Product::getStatus, ProductState.STATUS_ON_SALE);
-        if (kw != null) {
-            // 标题或艺术家模糊匹配
-            wrapper.and(w -> w.like(Product::getTitle, kw).or().like(Product::getArtist, kw));
+        // 击穿防护：single-flight，仅一个请求回源重建，其余等待后重试读缓存
+        String lockToken = productCacheService.tryLockList(cacheKey);
+        if (lockToken == null) {
+            for (int i = 0; i < REBUILD_RETRY_TIMES; i++) {
+                sleepQuietly(REBUILD_RETRY_INTERVAL_MILLIS);
+                cached = productCacheService.getList(cacheKey);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+            // 重试后仍 miss：降级直接回源（不回填，避免羊群效应，由持锁者回填）
+            return loadList(cacheKey, kw, g, minP, maxP, minYear, maxYear, normalizedSort, currentPage, size, false);
         }
-        if (g != null) {
-            wrapper.eq(Product::getGenre, g);
-        }
-        if (minP != null) {
-            wrapper.ge(Product::getPrice, minP);
-        }
-        if (maxP != null) {
-            wrapper.le(Product::getPrice, maxP);
-        }
-        if (minYear != null) {
-            wrapper.ge(Product::getReleaseYear, minYear);
-        }
-        if (maxYear != null) {
-            wrapper.le(Product::getReleaseYear, maxYear);
-        }
-        applySort(wrapper, normalizedSort);
 
-        Page<Product> pageParam = new Page<>(currentPage, size);
-        IPage<Product> result = this.page(pageParam, wrapper);
-
-        // 批量查询卖家信息，聚合进 VO
-        List<ProductVO> list = buildProductVOList(result.getRecords());
-        PageResult<ProductVO> pageResult = PageResult.of(list, result.getTotal(), currentPage, size);
-
-        // CAS 回填缓存：仅在版本未变时写回，避免与并发写操作的 evict 竞态产生旧值覆盖
-        productCacheService.casPutList(cacheKey, pageResult, version);
-        return pageResult;
+        try {
+            return loadList(cacheKey, kw, g, minP, maxP, minYear, maxYear, normalizedSort, currentPage, size, true);
+        } finally {
+            productCacheService.unlockList(cacheKey, lockToken);
+        }
     }
 
     /**
@@ -235,11 +224,55 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product>
         if (cached != null) {
             return cached;
         }
-        // 回源前记录详情缓存版本号，用于 CAS 回填
-        long version = productCacheService.getDetailVersion(id);
+        // 穿透防护：不存在的商品详情已缓存空标记，直接 404，不打 DB
+        if (productCacheService.isDetailNull(id)) {
+            throw new BusinessException(ErrCode.CODE_PRODUCT_NOT_FOUND, "商品不存在或已下架");
+        }
+
+        // 击穿防护：single-flight，仅一个请求回源重建，其余等待后重试读缓存
+        String lockToken = productCacheService.tryLockDetail(id);
+        if (lockToken == null) {
+            for (int i = 0; i < REBUILD_RETRY_TIMES; i++) {
+                sleepQuietly(REBUILD_RETRY_INTERVAL_MILLIS);
+                cached = productCacheService.getDetail(id);
+                if (cached != null) {
+                    return cached;
+                }
+                if (productCacheService.isDetailNull(id)) {
+                    throw new BusinessException(ErrCode.CODE_PRODUCT_NOT_FOUND, "商品不存在或已下架");
+                }
+            }
+            // 重试后仍 miss：降级直接回源（不回填，避免羊群效应，由持锁者回填）
+            return loadDetail(id, request, false);
+        }
+
+        try {
+            return loadDetail(id, request, true);
+        } finally {
+            productCacheService.unlockDetail(id, lockToken);
+        }
+    }
+
+    /**
+     * 回源数据库加载商品详情，可选择性回填缓存。
+     *
+     * <p>持锁的 single-flight 请求 {@code backfillCache=true} 负责回填缓存；降级路径
+     * {@code backfillCache=false} 只读 DB 不回填，避免羊群效应（由持锁者回填）。
+     *
+     * @param id            商品ID
+     * @param request       当前请求（读取登录态）
+     * @param backfillCache 是否回填缓存
+     * @return 商品详情
+     */
+    private ProductDetailVO loadDetail(BigInteger id, HttpServletRequest request, boolean backfillCache) {
+        long version = backfillCache ? productCacheService.getDetailVersion(id) : 0L;
 
         Product product = this.getById(id);
         if (product == null) {
+            if (backfillCache) {
+                // 穿透防护：缓存「不存在」空标记，短 TTL 内不打 DB
+                productCacheService.putDetailNull(id);
+            }
             throw new BusinessException(ErrCode.CODE_PRODUCT_NOT_FOUND, "商品不存在");
         }
 
@@ -255,10 +288,78 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product>
         ProductDetailVO detail = ProductDetailVO.from(product, seller);
 
         // 仅缓存公开在售商品详情，避免下架商品被非卖家经缓存读取；CAS 回填仅在版本未变时写回
-        if (ProductState.STATUS_ON_SALE.equals(product.getStatus())) {
+        if (backfillCache && ProductState.STATUS_ON_SALE.equals(product.getStatus())) {
             productCacheService.casPutDetail(id, detail, version);
         }
         return detail;
+    }
+
+    /**
+     * 回源数据库加载商品列表，可选择性回填缓存。
+     *
+     * @param cacheKey      列表缓存 key 后缀
+     * @param kw            归一化关键词
+     * @param g             归一化流派
+     * @param minP          最低价
+     * @param maxP          最高价
+     * @param minYear       最早年份
+     * @param maxYear       最晚年份
+     * @param sort          排序方式
+     * @param page          页码
+     * @param size          每页条数
+     * @param backfillCache 是否回填缓存
+     * @return 分页结果
+     */
+    private PageResult<ProductVO> loadList(String cacheKey, String kw, String g, BigDecimal minP, BigDecimal maxP,
+            Integer minYear, Integer maxYear, String sort, int page, int size, boolean backfillCache) {
+        // 回源前记录列表缓存全局版本号，用于 CAS 回填（避免回源旧值覆盖并发写的新值）
+        long version = backfillCache ? productCacheService.getListVersion() : 0L;
+
+        LambdaQueryWrapper<Product> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(Product::getStatus, ProductState.STATUS_ON_SALE);
+        if (kw != null) {
+            wrapper.and(w -> w.like(Product::getTitle, kw).or().like(Product::getArtist, kw));
+        }
+        if (g != null) {
+            wrapper.eq(Product::getGenre, g);
+        }
+        if (minP != null) {
+            wrapper.ge(Product::getPrice, minP);
+        }
+        if (maxP != null) {
+            wrapper.le(Product::getPrice, maxP);
+        }
+        if (minYear != null) {
+            wrapper.ge(Product::getReleaseYear, minYear);
+        }
+        if (maxYear != null) {
+            wrapper.le(Product::getReleaseYear, maxYear);
+        }
+        applySort(wrapper, sort);
+
+        Page<Product> pageParam = new Page<>(page, size);
+        IPage<Product> result = this.page(pageParam, wrapper);
+
+        List<ProductVO> list = buildProductVOList(result.getRecords());
+        PageResult<ProductVO> pageResult = PageResult.of(list, result.getTotal(), page, size);
+
+        if (backfillCache) {
+            productCacheService.casPutList(cacheKey, pageResult, version);
+        }
+        return pageResult;
+    }
+
+    /**
+     * 短暂休眠（击穿防护重试用），中断时恢复中断标志。
+     *
+     * @param millis 休眠毫秒数
+     */
+    private void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
