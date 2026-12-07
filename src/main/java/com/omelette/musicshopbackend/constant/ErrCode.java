@@ -23,8 +23,14 @@ public interface ErrCode {
     /** 商品不存在或已下架业务码（40401 / 100 -> HTTP 404） */
     int CODE_PRODUCT_NOT_FOUND = 40401;
 
+    /** 资源不存在（通用 404）业务码（40400 / 100 -> HTTP 404） */
+    int CODE_NOT_FOUND = 40400;
+
     /** 用户名或邮箱已存在业务码（40901 / 100 -> HTTP 409） */
     int CODE_USER_EXISTS = 40901;
+
+    /** 库存不足业务码（40902 / 100 -> HTTP 409） */
+    int CODE_STOCK_NOT_ENOUGH = 40902;
 
     /** 服务器内部错误业务码（50000 / 100 -> HTTP 500） */
     int CODE_INTERNAL_ERROR = 50000;
