@@ -85,12 +85,14 @@ public interface OrderService extends IService<Order> {
     OrderDetailVO cancelOrder(BigInteger userId, BigInteger orderId);
 
     /**
-     * 自动取消超时未支付的订单并回补库存（由定时任务调用）。
+     * 幂等地取消超时未支付订单并回补库存（由 MQ 延迟消息消费者调用）。
      *
-     * <p>扫描 {@code PENDING_PAYMENT} 且下单超过支付超时时长（10 分钟）仍未支付的订单，
-     * 逐单原子流转为 {@code CANCELED} 并回补下单时预扣的库存，避免长期未支付订单占用库存。
+     * <p>复用与手动取消相同的原子状态流转（{@code WHERE status = PENDING_PAYMENT} 抢占），
+     * 只有抢占成功的一方回补库存，从而对「消息重复投递 / 消费者重试 / 与买家手动取消并发」
+     * 均幂等。
      *
-     * @return 本次成功自动取消（并回补库存）的订单数量
+     * @param orderId 订单ID
+     * @return 状态流转成功（并回补库存）返回 true；订单已非待支付（已支付/已取消/不存在）返回 false
      */
-    int cancelExpiredOrders();
+    boolean cancelTimeoutOrder(BigInteger orderId);
 }

@@ -142,3 +142,23 @@ CREATE TRIGGER trg_orders_status_log
     SELECT NEW.id, OLD.status, NEW.status, IFNULL(@order_operator, 'unknown')
     FROM DUAL
     WHERE OLD.status <> NEW.status;
+
+DROP TABLE IF EXISTS order_timeout_outbox;
+
+-- 本地消息表（Transactional Outbox）：下单事务内与订单原子写入，由 OrderTimeoutMessageRelay
+-- 投递到 RabbitMQ 延迟队列（死信队列 + per-message TTL），publisher confirm 后置 SENT。
+CREATE TABLE order_timeout_outbox (
+    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '消息ID',
+    order_id    BIGINT UNSIGNED NOT NULL COMMENT '待取消订单ID',
+    deliver_at  DATETIME       NOT NULL COMMENT '目标投递时间（= 订单支付截止时间 payDeadline）',
+    status      VARCHAR(16)    NOT NULL DEFAULT 'PENDING' COMMENT '投递状态 PENDING/SENT',
+    retry_count INT UNSIGNED   NOT NULL DEFAULT 0 COMMENT '投递重试次数',
+    created_at  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    is_deleted  TINYINT        NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_outbox_order (order_id),
+    KEY idx_outbox_status_deliver (status, deliver_at),
+    CONSTRAINT chk_outbox_status CHECK (status IN ('PENDING','SENT'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='订单超时取消本地消息表（Outbox）';

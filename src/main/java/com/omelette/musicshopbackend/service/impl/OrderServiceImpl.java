@@ -150,6 +150,10 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
     @Autowired
     private ProductCacheService productCacheService;
 
+    /** 订单超时取消本地消息表（Outbox）：下单事务内原子记录待投递消息，由 relay 投递到 MQ 延迟队列 */
+    @Autowired
+    private OrderTimeoutOutboxService orderTimeoutOutboxService;
+
     /**
      * 结算下单：读取当前用户购物车，按卖家拆单生成订单，成功后清空对应购物车条目。
      *
@@ -266,7 +270,14 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
             orderItemService.saveBatch(orderItems);
 
             // 重新查询，取回数据库默认填充的 created_at 等字段
-            createdOrders.add(getById(order.getId()));
+            Order savedOrder = getById(order.getId());
+            createdOrders.add(savedOrder);
+
+            // 写入本地消息表（Outbox）：与订单创建处于同一事务，保证「订单已创建」与
+            // 「超时取消消息待投递」原子一致；后续由 OrderTimeoutMessageRelay 投递延迟消息。
+            // 一旦事务提交失败，outbox 记录随订单一起回滚，不会出现「有订单无消息」或反之。
+            orderTimeoutOutboxService.savePending(
+                    savedOrder.getId(), computePayDeadline(savedOrder.getCreatedAt()));
 
             // 记录待清空的购物车条目 ID
             for (CartItem item : sellerItems) {
@@ -482,31 +493,20 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order>
     }
 
     /**
-     * 自动取消超时未支付的订单并回补库存。
+     * 幂等地取消超时未支付订单并回补库存（供 MQ 延迟消息消费者调用）。
      *
-     * <p>扫描 {@code PENDING_PAYMENT} 且下单时间早于「当前时间 - 支付超时时长」的订单，
-     * 逐单原子流转为 {@code CANCELED} 并回补下单时预扣的库存。与 {@link #cancelOrder} 复用
-     * 同一套原子流转逻辑（{@link #cancelAndRestock}），避免与并发支付/取消竞争导致库存重复回补。
+     * <p>复用在 DB 层的状态机抢占 {@link #cancelAndRestock}（{@code WHERE status=PENDING_PAYMENT}
+     * 原子流转），只有抢占成功的一方回补库存。因此消息重复投递、消费者重试、以及与买家
+     * 手动取消并发，都不会重复回补库存；消息到达时订单已支付/已取消则返回 false，消费者直接
+     * 视为「处理完成」ack 跳过。
      *
-     * @return 本次成功自动取消（并回补库存）的订单数量
+     * @param orderId 订单ID
+     * @return 状态流转成功（并回补库存）返回 true；订单已非待支付（已支付/已取消/不存在）返回 false
      */
     @Transactional
     @Override
-    public int cancelExpiredOrders() {
-        // 支付截止时间：下单早于该时间仍未支付的订单视为超时
-        Date deadline = new Date(System.currentTimeMillis() - PAYMENT_TIMEOUT_MILLIS);
-        List<Order> expiredOrders = list(new LambdaQueryWrapper<Order>()
-                .eq(Order::getStatus, STATUS_PENDING_PAYMENT)
-                .lt(Order::getCreatedAt, deadline));
-
-        int canceled = 0;
-        for (Order order : expiredOrders) {
-            // 逐单原子取消并回补库存；返回 false 说明已被并发支付/取消，跳过不重复回补
-            if (cancelAndRestock(order.getId(), OPERATOR_SYSTEM)) {
-                canceled++;
-            }
-        }
-        return canceled;
+    public boolean cancelTimeoutOrder(BigInteger orderId) {
+        return cancelAndRestock(orderId, OPERATOR_SYSTEM);
     }
 
     /**

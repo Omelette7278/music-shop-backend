@@ -6,7 +6,7 @@
 
 - **协议**：HTTP/HTTPS，REST 风格
 - **数据格式**：`application/json; charset=utf-8`
-- **技术栈**：Java 17 · Spring Boot 4.2.0 · MyBatis-Plus 3.5.18 · Spring Data Redis · MySQL · BCrypt
+- **技术栈**：Java 17 · Spring Boot 4.2.0 · MyBatis-Plus 3.5.18 · Spring Data Redis · MySQL · BCrypt · Spring AMQP 4.2.0（RabbitMQ，订单超时消息）· Spring AI 2.1.0 + DeepSeek（自然语言搜索）
 - **认证**：Session + Cookie（服务端 `HttpSession`，前端 `fetch` 需 `credentials: 'include'`）
 
 ---
@@ -115,13 +115,14 @@
 | 10 | POST   | `/products`              | 发布商品                    | 登录          |
 | 11 | PUT    | `/products/{id}`         | 编辑商品（全量）            | 登录 + 归属   |
 | 12 | PATCH  | `/products/{id}/status`  | 上架 / 下架                 | 登录 + 归属   |
-| 13 | POST   | `/orders`                | 结算下单（按卖家拆单）      | 登录          |
-| 14 | GET    | `/orders`                | 订单列表（买家/卖家视角）   | 登录          |
-| 15 | GET    | `/orders/{id}`           | 订单详情                    | 登录 + 归属   |
-| 16 | POST   | `/orders/{id}/pay`       | 模拟支付                    | 登录 + 买家   |
-| 17 | POST   | `/orders/{id}/ship`      | 卖家发货                    | 登录 + 卖家   |
-| 18 | POST   | `/orders/{id}/confirm`   | 买家确认收货                | 登录 + 买家   |
-| 19 | POST   | `/orders/{id}/cancel`    | 取消订单                    | 登录 + 买家   |
+| 13 | POST   | `/products/search`       | 自然语言搜索（AI）          | 公开          |
+| 14 | POST   | `/orders`                | 结算下单（按卖家拆单）      | 登录          |
+| 15 | GET    | `/orders`                | 订单列表（买家/卖家视角）   | 登录          |
+| 16 | GET    | `/orders/{id}`           | 订单详情                    | 登录 + 归属   |
+| 17 | POST   | `/orders/{id}/pay`       | 模拟支付                    | 登录 + 买家   |
+| 18 | POST   | `/orders/{id}/ship`      | 卖家发货                    | 登录 + 卖家   |
+| 19 | POST   | `/orders/{id}/confirm`   | 买家确认收货                | 登录 + 买家   |
+| 20 | POST   | `/orders/{id}/cancel`    | 取消订单                    | 登录 + 买家   |
 | —  | GET    | `/health`                | 健康检查                    | 公开          |
 | —  | GET    | `/panic`                 | 异常处理测试（返回 `40000`）| 公开          |
 
@@ -241,6 +242,38 @@
   "seller": { "id": 1, "nickname": "爱丽丝", "avatar": "#2b6cb0" }
 }
 ```
+
+#### `POST /products/search` 自然语言搜索（AI）
+
+把用户的一句话（如「找一张 90 年代古典乐 CD，100 元以内，越新越好」）解析成结构化筛选条件，再复用 `GET /products` 的搜索逻辑返回结果。
+
+请求体（`NaturalSearchRequest`）：
+
+| 字段       | 类型   | 必填 | 说明                   |
+| ---------- | ------ | ---- | ---------------------- |
+| `query`    | string | 是   | 自然语言搜索词（非空） |
+| `page`     | int    | 否   | 页码，缺省 1           |
+| `pageSize` | int    | 否   | 每页条数，缺省 12      |
+
+响应 `data`（`NaturalSearchResult`）：
+
+```json
+{
+  "intent": {
+    "keyword": null, "genre": "CLASSICAL", "minPrice": null, "maxPrice": 100,
+    "minYear": 1990, "maxYear": 1999, "sort": "year_desc"
+  },
+  "page": { "list": [ "..." ], "total": 3, "page": 1, "pageSize": 12 }
+}
+```
+
+- `intent`：LLM（DeepSeek）解析出的结构化筛选条件，字段与 `GET /products` 查询参数一一对应（未提及为 `null`）；`minPrice`/`maxPrice` 为数字。供前端展示「我理解你想找什么」及联调排查。
+- `page`：搜索结果，复用 `PageResult<ProductVO>`（仅 `ON_SALE`）。
+
+> 实现原理：LLM 只做「翻译」——把自然语言转成 JSON 筛选条件，**不直接检索**；真正的搜索仍走 `ProductService.list`，因此自动命中已有的缓存、筛选、分页与 `ON_SALE` 过滤。
+> 降级兜底：LLM 调用失败或返回非法 JSON 时，把整句当 `keyword` 做关键词搜索，不阻塞主链路。
+> 依赖：`DEEPSEEK_API_KEY` 环境变量（Spring AI 2.1.0 + DeepSeek，走 OpenAI 兼容协议）；未配置 key 时自动降级为关键词搜索。
+
 
 #### `GET /products/{id}` 商品详情
 
@@ -416,6 +449,7 @@
 | `UpdateProfileRequest` | `PUT /users/me`               | `nickname`、`bio`、`avatar`                                    |
 | `ProductRequest`     | `POST /products` / `PUT /products/{id}` | `title`、`artist`、`genre`、`releaseYear`、`price`、`stock`、`cond`、`cover`、`description` |
 | `ProductStatusRequest` | `PATCH /products/{id}/status` | `status`                                                       |
+| `NaturalSearchRequest` | `POST /products/search`        | `query`、`page`、`pageSize`                                    |
 | `OrderCreateRequest` | `POST /orders`                  | `address`                                                      |
 
 ### 5.2 响应体（VO）
@@ -431,6 +465,8 @@
 | `OrderDetailVO`       | `id`、`orderNo`、`buyer`(SellerVO)、`seller`(SellerVO)、`status`、`totalAmount`(str)、`address`、`createdAt`、`payDeadline`、`items`(OrderItemVO[]) |
 | `OrderItemVO`         | `id`、`productId`、`title`、`artist`、`price`(str)、`quantity`、`subtotal`(str)             |
 | `OrderCreateResultVO` | `orders`(OrderVO[])、`count`                                                                 |
+| `SearchIntent`        | `keyword`、`genre`、`minPrice`、`maxPrice`、`minYear`、`maxYear`、`sort`（自然语言搜索解析出的筛选条件） |
+| `NaturalSearchResult` | `intent`(SearchIntent)、`page`(PageResult&lt;ProductVO&gt;)                                  |
 | `PageResult<T>`       | `list`、`total`、`page`、`pageSize`                                                           |
 
 ---
@@ -475,10 +511,16 @@
 
 > 注意：这与旧稿「下单不扣库存、支付扣库存」的决策（D5）**相反**，当前实现为「下单预扣、取消回补」。
 
-### 7.2 支付超时自动取消
+### 7.2 支付超时自动取消（本地消息表 Outbox + MQ）
 
 - 待支付订单支付超时时长为 **10 分钟**；`OrderVO`/`OrderDetailVO` 的 `payDeadline = createdAt + 10min`。
-- `OrderTimeoutTask` 每 **30 秒**扫描一次，将超时未支付的 `PENDING_PAYMENT` 订单原子流转为 `CANCELED` 并回补库存。
+- **下单事务内原子写消息**：`createOrders` 里随订单一起写一条 `order_timeout_outbox`（本地消息表，`deliver_at = payDeadline`），保证「订单已建」与「超时取消消息待投递」原子一致（Transactional Outbox），不再有「下单成功但消息丢失」的窗口。
+- **投递（生产者侧不丢）**：`OrderTimeoutMessageRelay` 每 **5 秒**扫描**已到期**（`deliver_at <= now`）的 outbox 记录，投递到 RabbitMQ 队列，收到 broker 确认（`CompletableFuture<Boolean>` = publisher confirm）后置 `SENT`；确认失败/异常保留 `PENDING` 并累加重试次数，下轮重试——消息最终必达。
+- **消费（幂等 + 手动确认）**：`OrderTimeoutConsumer` 收到消息后调用幂等的 `cancelTimeoutOrder`（复用 `WHERE status=PENDING_PAYMENT` 状态机抢占），成功 `ACCEPT`；瞬时故障有限重试（指数退避），重试耗尽 `REJECT` 由队列的 `x-dead-letter-exchange` 路由到死信队列（`order.timeout.dlq`）。
+- **延迟怎么实现**：Spring Boot 4.2 的 AMQP 客户端是 `spring-amqp-client`（Qpid Proton / AMQP 1.0），**不再提供** DLX+TTL「延迟队列」能力，因此「10 分钟延迟」由 outbox 的 `deliver_at` 字段 + relay 的「到期才投递」门控实现，MQ 只负责可靠异步投递与重试；等价效果、且不依赖 broker 延迟特性。
+- **依赖**：需 RabbitMQ 4.x（原生 AMQP 1.0），队列拓扑见 `rabbitmq/definitions.json`（由 `docker-compose up` 首次启动导入）。
+
+> 与旧「30 秒轮询扫描 `PENDING_PAYMENT` 订单」方案相比：轮询是「拉模型」，延迟最多晚 30 秒、数据量大后变慢、多实例重复扫描；Outbox + MQ 是「推模型」，延迟精确到 relay 周期（5 秒）且天然可扩展、可重试、可死信兜底。
 
 ### 7.3 订单状态机
 
@@ -518,12 +560,14 @@ PENDING_PAYMENT ──pay──▶ PAID ──ship──▶ SHIPPED ──confir
 | 订单 VO                | 无 `payDeadline`                 | `OrderVO`/`OrderDetailVO` 新增 `payDeadline`（下单 + 10min）              |
 | 时间字段               | ISO 8601 字符串（LocalDateTime） | `java.util.Date` 默认序列化为毫秒时间戳                                   |
 | 订单日志               | 触发器写 `order_log`             | 表与 Mapper 已建，但当前 SQL 无触发器、服务层未写入（审计暂未接线）        |
+| 自然语言搜索           | 无（旧稿未设计）                 | 新增 `POST /products/search`（Spring AI + DeepSeek，LLM 解析自然语言为筛选条件） |
 
 ---
 
 ## 9. 快速开始（供参考）
 
 1. 初始化数据库：建库 `music_shop`，执行 `src/main/resources/create_table.sql`（含 `DROP TABLE IF EXISTS`，可重复执行）。
-2. 按需修改 `src/main/resources/application.yaml` 中的 MySQL / Redis 连接信息（默认 `root/123456`、`localhost:6379`）。
-3. 启动 `MusicShopBackendApplication`（默认端口 8080，已启用 `@EnableScheduling` 定时任务）。
-4. 健康检查：`GET /health` 返回 `{ "code": 0, "message": "ok", "data": null }`。
+2. 启动 RabbitMQ 4.x（订单超时消息用，AMQP 1.0）：`docker compose up -d`（首次启动自动导入 `rabbitmq/definitions.json` 声明队列与死信拓扑）。
+3. 按需修改 `src/main/resources/application.yaml` 中的 MySQL / Redis / AMQP 连接信息（默认 `root/123456`、`localhost:6379`、`localhost:5672`）。
+4. 启动 `MusicShopBackendApplication`（默认端口 8080，已启用 `@EnableScheduling` 定时任务）。
+5. 健康检查：`GET /health` 返回 `{ "code": 0, "message": "ok", "data": null }`。

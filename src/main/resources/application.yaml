@@ -18,6 +18,17 @@ spring:
       database: 0
       timeout: 3s
 
+  # RabbitMQ（AMQP 1.0）配置：订单支付超时消息。Spring Boot 4.2 的 AMQP 客户端为
+  # spring-amqp-client（Qpid Proton / AMQP 1.0），配置前缀为 spring.amqp.*（而非 spring.rabbitmq.*）
+  amqp:
+    host: localhost
+    port: 5672
+    username: guest
+    password: guest
+    listener:
+      # 消费失败拒绝时不再重新入队（作为手动确认之外的安全网）
+      default-requeue-rejected: false
+
   # 大模型（LLM）配置：DeepSeek 走 OpenAI 兼容协议，复用 OpenAI 客户端
   ai:
     openai:

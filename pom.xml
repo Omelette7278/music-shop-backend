@@ -78,6 +78,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
+        <!-- Spring AMQP (RabbitMQ)：订单支付超时消息（本地消息表 Outbox + MQ，替换轮询扫描，见 TODO.md P0） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-amqp</artifactId>
+        </dependency>
         <!-- Spring AI：LLM 调用。DeepSeek 走 OpenAI 兼容协议，复用 OpenAI 客户端 -->
         <dependency>
             <groupId>org.springframework.ai</groupId>
