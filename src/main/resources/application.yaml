@@ -18,6 +18,17 @@ spring:
       database: 0
       timeout: 3s
 
+  # 大模型（LLM）配置：DeepSeek 走 OpenAI 兼容协议，复用 OpenAI 客户端
+  ai:
+    openai:
+      api-key: ${DEEPSEEK_API_KEY:}       # 从环境变量读取，不要硬编码进 git
+      base-url: https://api.deepseek.com  # DeepSeek 的 OpenAI 兼容端点
+      chat:
+        options:
+          model: deepseek-chat
+      embedding:
+        enabled: false                    # DeepSeek 无 OpenAI 兼容 embedding，禁用避免启动报错
+
   # 数据库初始化脚本：指向 resources 下的 create_table.sql
   sql:
     init:

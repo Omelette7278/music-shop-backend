@@ -3,10 +3,13 @@ package com.omelette.musicshopbackend.controller;
 import com.omelette.musicshopbackend.common.PageResult;
 import com.omelette.musicshopbackend.common.RequireLogin;
 import com.omelette.musicshopbackend.common.Response;
+import com.omelette.musicshopbackend.dto.NaturalSearchRequest;
 import com.omelette.musicshopbackend.dto.ProductRequest;
 import com.omelette.musicshopbackend.dto.ProductStatusRequest;
+import com.omelette.musicshopbackend.service.NaturalSearchService;
 import com.omelette.musicshopbackend.service.ProductService;
 import com.omelette.musicshopbackend.utils.UserUtils;
+import com.omelette.musicshopbackend.vo.NaturalSearchResult;
 import com.omelette.musicshopbackend.vo.ProductDetailVO;
 import com.omelette.musicshopbackend.vo.ProductVO;
 import jakarta.servlet.http.HttpServletRequest;
@@ -44,6 +47,10 @@ public class ProductController {
     /** 商品业务服务 */
     @Autowired
     private ProductService productService;
+
+    /** 自然语言搜索服务（LLM 解析搜索意图） */
+    @Autowired
+    private NaturalSearchService naturalSearchService;
 
     /**
      * 商品列表（含搜索/筛选/排序）。
@@ -84,6 +91,20 @@ public class ProductController {
                 page,
                 pageSize
         ));
+    }
+
+    /**
+     * 自然语言搜索：把用户的一句话（如「90 年代古典乐 CD，100 元以内」）解析成
+     * 结构化筛选条件，复用 {@link #list} 的搜索逻辑返回结果。
+     *
+     * @param request 自然语言搜索请求（query + 可选分页参数）
+     * @return 解析出的筛选条件 + 搜索结果
+     */
+    @PostMapping("/search")
+    public Response<NaturalSearchResult> naturalSearch(@RequestBody NaturalSearchRequest request) {
+        int page = request.getPage() == null ? 1 : request.getPage();
+        int pageSize = request.getPageSize() == null ? 12 : request.getPageSize();
+        return Response.ok(naturalSearchService.search(request.getQuery(), page, pageSize));
     }
 
     /**
